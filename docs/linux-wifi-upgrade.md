@@ -43,10 +43,24 @@ sudo ufw allow in on rqs-ap0 to any port 67 proto udp
 sudo ufw allow in on rqs-ap0 to any port 8899 proto tcp
 ```
 
+## Sending
+
+The phone opens a network and the computer joins it through iwd, then forgets
+it afterwards so iwd reconnects to the previous network. Nothing needs to be
+installed, but:
+
+- iwd must manage Wi-Fi on its own; not used when NetworkManager runs
+- the user must be allowed to talk to iwd over D-Bus (group `wheel` or
+  `network` with the default policy)
+- with one station per card, the computer leaves its own network for the
+  transfer
+
+`RQS_NO_SEND_WIFI_UPGRADE=1` keeps sends on Bluetooth.
+
 ## Troubleshooting
 
-The app log says why a transfer stayed on Bluetooth (`Bandwidth upgrade: …`).
-The unit's own log:
+The app log says why a transfer stayed on Bluetooth (`Bandwidth upgrade: …`,
+`WifiJoin: …`). For the receiving side:
 
 ```sh
 journalctl -u 'rquickshare-hotspot@*'

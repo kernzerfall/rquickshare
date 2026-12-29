@@ -523,52 +523,16 @@ pub async fn open_l2cap(peripheral: Peripheral, psm: u16) -> Result<BleChannel, 
 
     // Small for the reason `blea_send` gives: writes have to block until the
     // bytes are really on their way, or "finished" means nothing.
-    let (near, mut far) = tokio::io::duplex(16 * 1024);
+    let (near, far) = tokio::io::duplex(16 * 1024);
+    let (upgrade_tx, upgrade_rx) = mpsc::unbounded_channel::<tokio::net::TcpStream>();
+    let (switch_tx, switch_rx) = mpsc::unbounded_channel::<u64>();
+    let switched = Arc::new(tokio::sync::Notify::new());
+    let pump_switched = switched.clone();
 
     tokio::spawn(async move {
-        let mut link = Link::new(stream, Role::Sender);
-        let mut pending: Vec<u8> = Vec::new();
-
-        loop {
-            let mut buf = [0u8; 8192];
-            tokio::select! {
-                // Outbound: whole `[u32 length][frame]` messages only.
-                r = far.read(&mut buf) => {
-                    match r {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => pending.extend_from_slice(&buf[..n]),
-                    }
-                    if let Err(e) = link.send_frames(&mut pending).await {
-                        warn!("{INNER_NAME}: {e:#}");
-                        break;
-                    }
-                }
-
-                // Inbound.
-                packet = link.packets.recv() => {
-                    let Some(packet) = packet else { break };
-                    match link.receive(&packet).await {
-                        Ok(Inbound::Data { bytes, .. }) => {
-                            if far.write_all(bytes).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(Inbound::Goodbye) => {
-                            info!("{INNER_NAME}: peer closed the session");
-                            break;
-                        }
-                        Ok(Inbound::Introduction(_) | Inbound::Nothing) => {}
-                        Err(e) => {
-                            warn!("{INNER_NAME}: {e:#}");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        link.say_goodbye().await;
-        let heard_from_peer = link.close();
+        let link = Link::new(stream, Role::Sender);
+        let heard_from_peer =
+            run_outbound_session(link, far, upgrade_rx, switch_rx, pump_switched).await;
 
         // The link was brought up through BlueZ, so it is BlueZ's to drop. A
         // phone we stay connected to stops being discoverable as a receiver.
@@ -586,7 +550,132 @@ pub async fn open_l2cap(peripheral: Peripheral, psm: u16) -> Result<BleChannel, 
         }
     });
 
-    Ok(BleChannel { stream: near })
+    Ok(BleChannel {
+        stream: near,
+        upgrade_tx,
+        switch_tx,
+        switched,
+    })
+}
+
+/// Carry a send over the channel until it ends or moves onto the phone's
+/// Wi-Fi network; says whether the peer ever sent data. The move is the GATT
+/// pump's in `blea_send`: hold the upgraded socket, and on the switch send
+/// the bytes the sender wrote before it (SAFE_TO_CLOSE last) over L2CAP,
+/// then splice and fire `switched`.
+async fn run_outbound_session(
+    mut link: Link,
+    mut far: DuplexStream,
+    mut upgrade_rx: mpsc::UnboundedReceiver<tokio::net::TcpStream>,
+    mut switch_rx: mpsc::UnboundedReceiver<u64>,
+    switched: Arc<tokio::sync::Notify>,
+) -> bool {
+    let mut pending: Vec<u8> = Vec::new();
+    // Bytes taken off the duplex, to match against the switch's count.
+    let mut taken: u64 = 0;
+    let mut upgraded: Option<tokio::net::TcpStream> = None;
+
+    loop {
+        let mut buf = [0u8; 8192];
+        tokio::select! {
+            // Outbound: whole `[u32 length][frame]` messages only.
+            r = far.read(&mut buf) => {
+                match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        taken += n as u64;
+                        pending.extend_from_slice(&buf[..n]);
+                    }
+                }
+                if let Err(e) = link.send_frames(&mut pending).await {
+                    warn!("{INNER_NAME}: {e:#}");
+                    break;
+                }
+            }
+
+            // Inbound.
+            packet = link.packets.recv() => {
+                let Some(packet) = packet else { break };
+                match link.receive(&packet).await {
+                    Ok(Inbound::Data { bytes, .. }) => {
+                        if far.write_all(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Inbound::Goodbye) => {
+                        info!("{INNER_NAME}: peer closed the session");
+                        break;
+                    }
+                    Ok(Inbound::Introduction(_) | Inbound::Nothing) => {}
+                    Err(e) => {
+                        warn!("{INNER_NAME}: {e:#}");
+                        break;
+                    }
+                }
+            }
+
+            // Held until the old channel is released.
+            Some(sock) = upgrade_rx.recv() => {
+                info!("{INNER_NAME}: upgraded socket ready, holding for release");
+                upgraded = Some(sock);
+            }
+
+            Some(written) = switch_rx.recv() => {
+                // `select!` may pick the switch before the socket when both
+                // are ready, so take it from its channel if it is waiting.
+                let Some(mut sock) = upgraded.take().or_else(|| upgrade_rx.try_recv().ok()) else {
+                    // Ending the session fails the transfer instead of leaving
+                    // the sender waiting on `switched`.
+                    warn!("{INNER_NAME}: asked to switch with no upgraded socket; ending the transfer");
+                    break;
+                };
+
+                let left = written.saturating_sub(taken) + pending.len() as u64;
+                if left > 0 {
+                    info!("{INNER_NAME}: sending the last {left} B over Bluetooth before switching");
+                }
+                while taken < written {
+                    let n = match far.read(&mut buf).await {
+                        Ok(0) | Err(_) => return link.close(),
+                        Ok(n) => n,
+                    };
+                    taken += n as u64;
+                    pending.extend_from_slice(&buf[..n]);
+                    if let Err(e) = link.send_frames(&mut pending).await {
+                        warn!("{INNER_NAME}: {e:#}");
+                        return link.close();
+                    }
+                }
+                // The sender writes whole frames, so none is left half-taken
+                // once its count is reached.
+                if !pending.is_empty() {
+                    warn!(
+                        "{INNER_NAME}: {} B of a frame left over at the switch; ending the transfer",
+                        pending.len()
+                    );
+                    break;
+                }
+
+                // The phone reads the old channel until it ends, so close the
+                // service channel before switching, as the receive side does.
+                link.say_goodbye().await;
+                info!("{INNER_NAME}: switching the stream onto the upgraded socket");
+
+                // The splice is live from here; release the sender.
+                switched.notify_waiters();
+                match tokio::io::copy_bidirectional(&mut sock, &mut far).await {
+                    Ok((from_peer, to_peer)) => info!(
+                        "{INNER_NAME}: upgraded socket closed ({from_peer} B in, {to_peer} B out)"
+                    ),
+                    Err(e) => warn!("{INNER_NAME}: upgraded socket failed: {e}"),
+                }
+                return link.close();
+            }
+        }
+    }
+
+    link.say_goodbye().await;
+    link.close()
 }
 
 /// What a channel opened to us needs from the receiver it belongs to.

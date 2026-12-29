@@ -91,6 +91,11 @@ pub use hotspot_win::*;
 mod hotspot_linux;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use hotspot_linux::*;
+// Joining the phone's network when sending, through iwd.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod wifi_join_linux;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use wifi_join_linux::*;
 // Windows WiFi Direct group owner for the WIFI_DIRECT bandwidth-upgrade medium.
 #[cfg(all(feature = "experimental", target_os = "windows"))]
 mod wifi_direct_win;

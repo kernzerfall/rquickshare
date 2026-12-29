@@ -134,16 +134,22 @@ fn classify_accept_error(e: &std::io::Error) -> AcceptError {
 
 /// What the BLE send path hands `drive_outbound` so a transfer can move onto
 /// WiFi: where the upgraded socket arrives, the release signal (carrying how
-/// many bytes were written by then), and the splice notification. Only Windows
-/// can join the phone's hotspot, so elsewhere the type has no values and a send
-/// always stays on the transport it started on.
-#[cfg(all(feature = "experimental", target_os = "windows"))]
+/// many bytes were written by then), and the splice notification. Windows and
+/// Linux can join the phone's hotspot; elsewhere the type has no values and a
+/// send always stays on the transport it started on.
+#[cfg(all(
+    feature = "experimental",
+    any(target_os = "linux", target_os = "windows")
+))]
 type UpgradeSinks = (
     tokio::sync::mpsc::UnboundedSender<tokio::net::TcpStream>,
     tokio::sync::mpsc::UnboundedSender<u64>,
     std::sync::Arc<tokio::sync::Notify>,
 );
-#[cfg(not(all(feature = "experimental", target_os = "windows")))]
+#[cfg(not(all(
+    feature = "experimental",
+    any(target_os = "linux", target_os = "windows")
+)))]
 type UpgradeSinks = std::convert::Infallible;
 
 /// How one send differs from the defaults: what its transport needs, and
@@ -370,12 +376,12 @@ impl TcpServer {
             #[cfg(feature = "experimental")]
             let _pause = crate::hdl::DiscoveryPause::new();
 
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             let (stream, upgrade_sinks) = (
                 channel.stream,
                 Some((channel.upgrade_tx, channel.switch_tx, channel.switched)),
             );
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let (stream, upgrade_sinks) = (channel.stream, None);
             // 8 KB, not the default 512 KB. Nothing else happens while a chunk
             // is being written, so the chunk size is also the granularity at
@@ -461,12 +467,18 @@ impl TcpServer {
             or.set_qr_key(key);
         }
         if let Some(sinks) = options.upgrade_sinks {
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "linux", target_os = "windows")
+            ))]
             {
                 let (upgrade_tx, switch_tx, switched) = sinks;
                 or.set_upgrade_sinks(upgrade_tx, switch_tx, switched);
             }
-            #[cfg(not(all(feature = "experimental", target_os = "windows")))]
+            #[cfg(not(all(
+                feature = "experimental",
+                any(target_os = "linux", target_os = "windows")
+            )))]
             match sinks {}
         }
 
@@ -531,7 +543,10 @@ impl TcpServer {
         // Every way out of the loop above ends the transfer, shutdown through
         // `ctk` included, so this is where a WiFi upgrade is undone for all of
         // them. A second call after `handle` already did it is harmless.
-        #[cfg(all(feature = "experimental", target_os = "windows"))]
+        #[cfg(all(
+            feature = "experimental",
+            any(target_os = "linux", target_os = "windows")
+        ))]
         or.cleanup_upgrade().await;
 
         Ok(())
