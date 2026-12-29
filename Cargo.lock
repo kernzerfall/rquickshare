@@ -4158,6 +4158,8 @@ dependencies = [
  "btleplug",
  "bytes",
  "cbc",
+ "dbus",
+ "dbus-tokio",
  "directories",
  "futures",
  "hex",

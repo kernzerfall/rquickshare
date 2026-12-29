@@ -1,0 +1,159 @@
+#!/bin/bash
+# Additional terms apply to parts of this file: see ADDITIONAL-TERMS.md.
+#
+# Opens a Wi-Fi network for one Quick Share transfer beside the connection in
+# use (the WIFI_HOTSPOT upgrade medium), with its own wpa_supplicant and
+# dnsmasq, so no network manager is involved.
+#
+# Run as root by rquickshare-hotspot@<user>.service: `open USER` for the life
+# of the network, `close USER` after it. Only <user> can read the password.
+set -euo pipefail
+
+readonly ap=rqs-ap0
+readonly dir=/run/rquickshare-hotspot
+# Nothing on this subnet routes anywhere.
+readonly gateway=192.168.49.1
+readonly action=${1:-} user=${2:-}
+
+close() {
+    local pid
+    for pid in "$dir"/dnsmasq.pid "$dir"/wpa_supplicant.pid; do
+        [ -s "$pid" ] && kill "$(cat "$pid")" 2>/dev/null || true
+    done
+    iw dev "$ap" del 2>/dev/null || true
+    rm -f "$dir"/network "$dir"/network.new "$dir"/wpa_supplicant.conf \
+        "$dir"/dnsmasq.pid "$dir"/wpa_supplicant.pid
+}
+
+# Unambiguous letters and digits. Read a bounded amount: `tr < /dev/urandom |
+# head` logs a broken pipe every time.
+random() {
+    local chars
+    chars=$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'A-HJ-NP-Za-km-z2-9')
+    echo "${chars:0:$1}"
+}
+
+# The Wi-Fi interface that is connected, else the first one there is.
+station() {
+    local path name first=
+    for path in /sys/class/net/*/phy80211; do
+        [ -e "$path" ] || continue
+        name=${path%/phy80211}
+        name=${name##*/}
+        iw dev "$name" info | grep -q 'type managed' || continue
+        if iw dev "$name" link | grep -q '^Connected'; then
+            echo "$name"
+            return
+        fi
+        first=${first:-$name}
+    done
+    echo "$first"
+}
+
+open() {
+    local wlan freq in_use ssid passphrase monitor wpa
+
+    # The instance name must be a user; the password is handed to them.
+    id -u -- "$user" > /dev/null
+
+    wlan=$(station)
+    if [ -z "$wlan" ]; then
+        echo "no Wi-Fi interface" >&2
+        exit 1
+    fi
+
+    # Most cards host an AP beside a connection only on its channel (`iw list`:
+    # "#channels <= 1"), and 5 GHz is no-IR in most regulatory domains. So the
+    # connection's channel if it is 2.4 GHz, channel 6 without a connection,
+    # and nothing beside a 5 GHz one.
+    freq=2437
+    in_use=$(iw dev "$wlan" link | awk '$1 == "freq:" { print int($2) }')
+    if [ -n "$in_use" ]; then
+        if [ "$in_use" -lt 2412 ] || [ "$in_use" -gt 2472 ]; then
+            echo "$wlan is connected on $in_use MHz; a network can only be opened beside a 2.4 GHz connection" >&2
+            exit 1
+        fi
+        freq=$in_use
+    fi
+
+    # AP, not P2P-GO: wpa_supplicant turns any other type into a station when
+    # it starts, and most cards refuse a second station (EBUSY).
+    iw dev "$wlan" interface add "$ap" type __ap
+    # A random, locally administered address.
+    ip link set "$ap" address "$(od -An -N5 -tx1 /dev/urandom |
+        awk '{ printf "02:%s:%s:%s:%s:%s", $1, $2, $3, $4, $5 }')"
+
+    ssid=DIRECT-rq$(random 4)
+    passphrase=$(random 16)
+    (
+        umask 077
+        # p2p_disabled: the card's one P2P device may be iwd's or
+        # NetworkManager's.
+        cat > "$dir/wpa_supplicant.conf" <<EOF
+ap_scan=2
+p2p_disabled=1
+network={
+    ssid="$ssid"
+    mode=2
+    frequency=$freq
+    proto=RSN
+    key_mgmt=WPA-PSK
+    pairwise=CCMP
+    group=CCMP
+    psk="$passphrase"
+}
+EOF
+    )
+
+    # The interface gets a carrier when the network is on the air; listen
+    # before starting wpa_supplicant so the event can't be missed.
+    coproc monitor { exec ip -o monitor link; }
+    # Not daemonized: the script waits on it at the end.
+    wpa_supplicant -D nl80211 -i "$ap" -c "$dir/wpa_supplicant.conf" &
+    wpa=$!
+    echo "$wpa" > "$dir/wpa_supplicant.pid"
+    # Look once in case the carrier came before ip subscribed. Bounded because
+    # wpa_supplicant reports no failure to start beaconing.
+    if ! ip -o link show dev "$ap" | grep -q LOWER_UP &&
+        ! timeout 10 grep -q -m1 -E "^[0-9]+: $ap[:@].*LOWER_UP" <&"${monitor[0]}"; then
+        kill "$monitor_PID" 2>/dev/null || true
+        echo "the network did not come up on $freq MHz" >&2
+        exit 1
+    fi
+    kill "$monitor_PID" 2>/dev/null || true
+
+    ip addr replace "$gateway/24" dev "$ap"
+    # Addresses only, no route or DNS. Leases stay in memory, so dnsmasq can
+    # drop root and needs nowhere to write.
+    dnsmasq --conf-file=/dev/null --port=0 --interface="$ap" \
+        --except-interface=lo --bind-interfaces --dhcp-authoritative \
+        --dhcp-range=192.168.49.10,192.168.49.50,1h \
+        --dhcp-option=3 --dhcp-option=6 \
+        --leasefile-ro --pid-file="$dir/dnsmasq.pid"
+
+    # Renamed into place, so it is never read half-written.
+    (
+        umask 077
+        printf '%s\n' "$ssid" "$passphrase" "$gateway" > "$dir/network.new"
+    )
+    chown -- "$user" "$dir/network.new"
+    mv "$dir/network.new" "$dir/network"
+
+    # Ready ends the app's wait (Type=notify). Staying with wpa_supplicant
+    # keeps the unit active exactly while the network is up, so RuntimeMaxSec
+    # applies.
+    systemd-notify --ready
+    wait "$wpa"
+}
+
+case $action in
+open)
+    close
+    open
+    ;;
+close) close ;;
+*)
+    echo "usage: $0 open|close USER" >&2
+    exit 2
+    ;;
+esac

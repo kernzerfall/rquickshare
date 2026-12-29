@@ -86,6 +86,11 @@ pub use wifi_join_win::*;
 mod hotspot_win;
 #[cfg(all(feature = "experimental", target_os = "windows"))]
 pub use hotspot_win::*;
+// The same medium on Linux, opened by a system unit from linux/hotspot/.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod hotspot_linux;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use hotspot_linux::*;
 // Windows WiFi Direct group owner for the WIFI_DIRECT bandwidth-upgrade medium.
 #[cfg(all(feature = "experimental", target_os = "windows"))]
 mod wifi_direct_win;

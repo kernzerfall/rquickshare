@@ -130,8 +130,18 @@ pub struct InboundRequest<S> {
     /// so tethering is torn down with the request rather than left running.
     #[cfg(all(feature = "experimental", target_os = "windows"))]
     hotspot: Option<crate::hdl::WindowsHotspot>,
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    /// The Linux network for the same medium; dropping it closes the network.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    linux_hotspot: Option<crate::hdl::LinuxHotspot>,
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "linux", target_os = "windows")
+    ))]
     hotspot_creds: Option<crate::hdl::HotspotCredentials>,
+    /// A retry reopened WIFI_LAN while the hotspot offer was out; offer WIFI_LAN
+    /// if the phone turns the hotspot down.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    lan_retry_pending: bool,
     /// Whether the shared upgrade listener on 0.0.0.0:8899 is already up. Both
     /// the WIFI_LAN and WIFI_HOTSPOT offers can be sent for one transfer, and a
     /// single listener accepts whichever interface the phone reaches us on - so
@@ -225,8 +235,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             switch_tx: None,
             #[cfg(all(feature = "experimental", target_os = "windows"))]
             hotspot: None,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            linux_hotspot: None,
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "linux", target_os = "windows")
+            ))]
             hotspot_creds: None,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            lan_retry_pending: false,
             #[cfg(all(
                 feature = "experimental",
                 any(target_os = "linux", target_os = "windows")
@@ -1020,6 +1037,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             );
             return;
         };
+        #[cfg(target_os = "linux")]
+        if offer == UpgradeOffer::WifiHotspot && !worth_a_hotspot(self.bytes_left()) {
+            info!(
+                "Bandwidth upgrade: {} B left, too little to open a network for; staying on the prior channel",
+                self.bytes_left()
+            );
+            return;
+        }
         self.upgrade_offered = Some(offer);
 
         let sent = match offer {
@@ -1049,6 +1074,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                 }
             }
             Some(UpgradeOffer::WifiHotspot) => {
+                // Nothing will use the network now.
+                #[cfg(target_os = "linux")]
+                {
+                    self.linux_hotspot = None;
+                    if std::mem::take(&mut self.lan_retry_pending) {
+                        info!("Bandwidth upgrade: the phone turned down the hotspot and is back on Wi-Fi; offering WIFI_LAN again");
+                        self.reoffer_lan().await;
+                        return;
+                    }
+                }
                 warn!("Bandwidth upgrade: the phone turned down the hotspot; staying on the prior channel")
             }
             None => debug!("Bandwidth upgrade: failure for a medium we didn't offer"),
@@ -1065,9 +1100,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
     /// a path. It waits for one, and when none came it gave up ten seconds
     /// after the transfer started and sent the whole file over Bluetooth.
     ///
-    /// Linux only. Elsewhere the hotspot offer is out by the time a retry
+    /// Linux only. On Windows the hotspot offer is out by the time a retry
     /// arrives, and a phone must not be handed a second path while it may be
-    /// taking the first - see `offer_upgrade_paths`.
+    /// taking the first - see `offer_upgrade_paths`. Here that applies once the
+    /// hotspot is offered: the retry then waits for the phone's answer to it.
     #[cfg(all(feature = "experimental", target_os = "linux"))]
     async fn retry_lan_upgrade(
         &mut self,
@@ -1081,7 +1117,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             return;
         }
 
+        if hotspot_offer_pending(self.upgrade_offered, self.linux_hotspot.is_some()) {
+            info!("Bandwidth upgrade: the phone is back on Wi-Fi, but the hotspot offer is out; waiting for its answer");
+            self.lan_retry_pending = true;
+            return;
+        }
+
         info!("Bandwidth upgrade: the phone is back on Wi-Fi; offering WIFI_LAN again");
+        self.reoffer_lan().await;
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn reoffer_lan(&mut self) {
         self.lan_upgrade_failed = false;
         self.upgrade_offered = Some(UpgradeOffer::WifiLan);
         if let Err(e) = self.offer_wifi_lan_upgrade().await {
@@ -1218,11 +1265,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         Ok(())
     }
 
+    /// The Linux `ensure_hotspot`. A network that can't be opened is logged and
+    /// leaves the transfer where it is.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    async fn ensure_hotspot(&mut self) -> Result<(), anyhow::Error> {
+        if self.linux_hotspot.is_some() {
+            debug!("Bandwidth upgrade: hotspot already up");
+            return Ok(());
+        }
+
+        let (handle, creds) = match crate::hdl::LinuxHotspot::start().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("Bandwidth upgrade: hotspot start failed: {e}");
+                return Ok(());
+            }
+        };
+        info!(
+            "Bandwidth upgrade: hotspot up (ssid={}, gateway={}, port=8899)",
+            creds.ssid, creds.gateway
+        );
+        self.linux_hotspot = Some(handle);
+        self.hotspot_creds = Some(creds);
+
+        self.ensure_upgrade_listener(8899).await;
+        Ok(())
+    }
+
     /// Offer WIFI_HOTSPOT. Unlike the WiFi Direct frame this one is
     /// unambiguous - ssid/password/gateway/port is a plain soft-AP the phone
     /// joins as an ordinary client, with no P2P device discovery and no
     /// auth-type incompatibility between GMS versions.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "linux", target_os = "windows")
+    ))]
     async fn offer_wifi_hotspot_upgrade(&mut self) -> Result<(), anyhow::Error> {
         use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             upgrade_path_info::{Medium, WifiHotspotCredentials},
@@ -1277,11 +1354,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             creds.ssid, creds.gateway, port
         );
 
-        Ok(())
-    }
-
-    #[cfg(all(feature = "experimental", target_os = "linux"))]
-    async fn offer_wifi_hotspot_upgrade(&mut self) -> Result<(), anyhow::Error> {
         Ok(())
     }
 
@@ -1412,8 +1484,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
 
         // Claim exactly what we will offer, and offer both when we can.
         //
-        // WIFI_HOTSPOT is the soft-AP a phone with no network joins (Windows
-        // only - there is no Linux hotspot host yet). WIFI_LAN is added whenever
+        // WIFI_HOTSPOT is the soft-AP a phone with no network joins: Windows'
+        // Mobile Hotspot, or on Linux the unit from linux/hotspot/ when it is
+        // installed. WIFI_LAN is added whenever
         // we have a LAN address, because the phone's WiFi state is not knowable
         // at negotiation time - the Quick Share extension drops WiFi to send and
         // then reconnects, so a phone that reported no LAN in its
@@ -1432,7 +1505,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             medium_names.push("WIFI_LAN");
         }
         #[cfg(target_os = "windows")]
-        {
+        let can_host = true;
+        #[cfg(target_os = "linux")]
+        let can_host = crate::hdl::hotspot_available().await;
+        if can_host {
             supported_medium.push(Medium::WifiHotspot.into());
             medium_names.push("WIFI_HOTSPOT");
         }
@@ -2204,6 +2280,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         }
     }
 
+    /// Bytes still to come, by the sizes the sender declared.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    fn bytes_left(&self) -> u64 {
+        self.state
+            .transferred_files
+            .values()
+            .map(|f| u64::try_from(f.total_size - f.bytes_transferred).unwrap_or(0))
+            .sum()
+    }
+
     /// Whether this transport can adopt an upgraded socket (only BLE on
     /// Windows and Linux can).
     fn can_upgrade(&self) -> bool {
@@ -2722,6 +2808,25 @@ fn retry_reopens_lan(listed: &[i32], lan_failed: bool) -> bool {
     lan_failed && listed.contains(&(Medium::WifiLan as i32))
 }
 
+/// Below this much left to receive, the transfer stays on Bluetooth. Moving
+/// takes ~7 s at ~90 KB/s over Bluetooth, so less is done before the network
+/// is used, and closing the network while the phone is still joining makes
+/// it fail its next transfers (seen with a Pixel 9 Pro).
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const HOTSPOT_WORTH_IT: u64 = 1024 * 1024;
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn worth_a_hotspot(bytes_left: u64) -> bool {
+    bytes_left >= HOTSPOT_WORTH_IT
+}
+
+/// Whether the hotspot offer is out and unanswered (turning it down closes the
+/// network). A WIFI_LAN offer now would be a second path at once.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn hotspot_offer_pending(offered: Option<UpgradeOffer>, hotspot_up: bool) -> bool {
+    offered == Some(UpgradeOffer::WifiHotspot) && hotspot_up
+}
+
 /// Accept connections on the upgrade listener until one introduces itself as
 /// `expected_endpoint_id`, hand that socket to `upgrade_tx`, and stop.
 ///
@@ -2928,6 +3033,30 @@ mod tests {
         // It failed, and the phone still has no network to take it on.
         assert!(!retry_reopens_lan(&[Medium::Ble as i32], true));
         assert!(!retry_reopens_lan(&[], true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hotspot_only_for_transfers_worth_moving() {
+        // A screenshot: done over Bluetooth before the phone could join.
+        assert!(!worth_a_hotspot(177_892));
+        assert!(!worth_a_hotspot(0));
+        assert!(worth_a_hotspot(HOTSPOT_WORTH_IT));
+        assert!(worth_a_hotspot(22_964_911));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lan_retry_waits_while_the_hotspot_offer_is_out() {
+        assert!(hotspot_offer_pending(Some(UpgradeOffer::WifiHotspot), true));
+        // Turned down (the network is closed then), or never opened.
+        assert!(!hotspot_offer_pending(
+            Some(UpgradeOffer::WifiHotspot),
+            false
+        ));
+        // The LAN was the last offer, or none was made.
+        assert!(!hotspot_offer_pending(Some(UpgradeOffer::WifiLan), true));
+        assert!(!hotspot_offer_pending(None, false));
     }
 
     #[test]

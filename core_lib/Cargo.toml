@@ -13,6 +13,10 @@ path = "src/bin.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bluer = { version = "0.17", features = ["full"], optional = true }
+# Starting the Wi-Fi network unit through systemd on the system bus. Both are
+# already in the tree through bluer, so these add no crates.
+dbus = { version = "0.9", features = ["futures"], optional = true }
+dbus-tokio = { version = "0.7", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
@@ -90,4 +94,4 @@ prost-build = "0.14"
 
 [features]
 default = ["experimental"]
-experimental = ["bluer", "btleplug", "windows", "windows-future"]
+experimental = ["bluer", "btleplug", "dbus", "dbus-tokio", "windows", "windows-future"]

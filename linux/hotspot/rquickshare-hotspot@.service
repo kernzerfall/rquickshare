@@ -1,0 +1,32 @@
+# Additional terms apply to parts of this file: see ADDITIONAL-TERMS.md.
+#
+# A Wi-Fi network for one Quick Share transfer to the user named by the
+# instance. rquickshare starts and stops it over D-Bus.
+[Unit]
+Description=Wi-Fi network for a Quick Share transfer to %i
+
+[Service]
+# Ready once the network is up and its credentials are written.
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/lib/rquickshare/rquickshare-hotspot open %i
+# Also cleans up after a failed start.
+ExecStopPost=/usr/lib/rquickshare/rquickshare-hotspot close %i
+# The script itself gives up after 10 s.
+TimeoutStartSec=20
+# Closes a network left behind by a killed app.
+RuntimeMaxSec=1h
+
+RuntimeDirectory=rquickshare-hotspot
+RuntimeDirectoryMode=0711
+
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_CHOWN CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET
